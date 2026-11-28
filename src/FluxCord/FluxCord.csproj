@@ -5,9 +5,9 @@
     <TargetFramework>net10.0-windows</TargetFramework>
     <RootNamespace>FluxCord</RootNamespace>
     <AssemblyName>FluxCordP2P</AssemblyName>
-    <Version>2.3.4</Version>
-    <FileVersion>2.3.4.0</FileVersion>
-    <AssemblyVersion>2.3.4.0</AssemblyVersion>
+    <Version>2.3.5</Version>
+    <FileVersion>2.3.5.0</FileVersion>
+    <AssemblyVersion>2.3.5.0</AssemblyVersion>
     <Platforms>x64</Platforms>
     <Platform>x64</Platform>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
