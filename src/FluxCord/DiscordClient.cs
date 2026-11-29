@@ -153,10 +153,15 @@ public sealed class DiscordClient
 
     public event Action? StateChanged;
     public event Action? ReadyCompleted;
+    public long ChatRenderRevision { get; private set; } = 1;
 
     private DiscordClient() { }
 
-    private void Notify() => StateChanged?.Invoke();
+    private void Notify()
+    {
+        ChatRenderRevision++;
+        StateChanged?.Invoke();
+    }
 
     private static string DetectLocalLanIp()
     {
