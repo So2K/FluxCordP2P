@@ -1855,14 +1855,24 @@ public sealed class DiscordClient
                 MediaNative.fc_watch_stop_slot(slot);
                 _watches.Remove(oldest.StreamerUserId);
             }
+            float savedVol = 1.0f;
+            if (SettingsStore.Current.StreamVolumes != null && SettingsStore.Current.StreamVolumes.TryGetValue(streamerUserId, out var sv))
+                savedVol = Math.Clamp(sv, 0f, 2f);
+            bool savedMuted = savedVol <= 0.001f;
+            if (SettingsStore.Current.StreamMuted != null && SettingsStore.Current.StreamMuted.TryGetValue(streamerUserId, out var sm))
+                savedMuted = sm;
+
             _watches[streamerUserId] = new WatchSession
             {
                 Slot = slot,
                 StreamKey = $"p2p:{channelId}:{streamerUserId}",
                 StreamerUserId = streamerUserId,
                 StreamerName = streamerName,
+                Volume = savedVol,
+                Muted = savedMuted,
                 Status = $"Подключение к P2P стриму {streamerName}..."
             };
+            MediaNative.fc_watch_set_volume_slot(slot, savedMuted ? 0f : savedVol);
             if (focusImmediately) FocusedStreamUserId = streamerUserId;
         }
         SoundFx.Play(UiSound.StreamStart);
@@ -1921,12 +1931,19 @@ public sealed class DiscordClient
     public void SetStreamVolume(string userId, float vol)
     {
         vol = Math.Clamp(vol, 0f, 2f);
+        bool muted = vol <= 0.001f;
+        SettingsStore.Current.StreamVolumes ??= new();
+        SettingsStore.Current.StreamMuted ??= new();
+        if (!muted) SettingsStore.Current.StreamVolumes[userId] = vol;
+        SettingsStore.Current.StreamMuted[userId] = muted;
+        SettingsStore.Save();
+
         lock (_watchLock)
         {
             if (_watches.TryGetValue(userId, out var ws))
             {
                 ws.Volume = vol;
-                ws.Muted = vol <= 0.001f;
+                ws.Muted = muted;
                 MediaNative.fc_watch_set_volume_slot(ws.Slot, ws.Muted ? 0f : ws.Volume);
             }
         }
@@ -1940,6 +1957,12 @@ public sealed class DiscordClient
             if (_watches.TryGetValue(userId, out var ws))
             {
                 ws.Muted = !ws.Muted;
+                if (!ws.Muted && ws.Volume < 0.05f) ws.Volume = 1.0f;
+                SettingsStore.Current.StreamVolumes ??= new();
+                SettingsStore.Current.StreamMuted ??= new();
+                SettingsStore.Current.StreamVolumes[userId] = ws.Volume;
+                SettingsStore.Current.StreamMuted[userId] = ws.Muted;
+                SettingsStore.Save();
                 MediaNative.fc_watch_set_volume_slot(ws.Slot, ws.Muted ? 0f : ws.Volume);
             }
         }

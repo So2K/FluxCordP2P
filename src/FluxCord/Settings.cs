@@ -45,6 +45,8 @@ public sealed class FluxSettings
     public uint HotkeyOverlayMod { get; set; } = 0x0002 | 0x0004; // Ctrl+Shift
     public uint HotkeyOverlayVk { get; set; } = 0x4F;         // O
     public Dictionary<string, float> UserVolumes { get; set; } = new();
+    public Dictionary<string, float> StreamVolumes { get; set; } = new();
+    public Dictionary<string, bool> StreamMuted { get; set; } = new();
 
     // P2P + Jetson Orin Nano Identity & Room Config
     public string P2pUserId { get; set; } = "";

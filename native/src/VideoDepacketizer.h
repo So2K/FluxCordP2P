@@ -27,10 +27,13 @@ public:
         }
     }
     bool isHevc() const { return is_hevc_; }
+    void setRtxEnabled(bool on) { rtx_enabled_ = on; }
+    bool rtxEnabled() const { return rtx_enabled_; }
 
     void reset() {
         frames_.clear();
         empty_probe_seqs_.clear();
+        nack_state_.clear();
         has_seq_ = false;
         last_ext_seq_ = -1;
         last_emitted_max_seq_ = -1;
@@ -43,9 +46,75 @@ public:
     /// Record a 0-byte RTP padding/BWE probe packet sequence number so it never looks like a lost video packet!
     void noteEmptyProbeSeq(uint16_t seq) {
         int64_t ext = unwrapSeq(seq);
+        nack_state_.erase(ext);
         if (last_emitted_max_seq_ >= 0 && ext <= last_emitted_max_seq_) return;
         empty_probe_seqs_.insert(ext);
         while (empty_probe_seqs_.size() > 256) empty_probe_seqs_.erase(empty_probe_seqs_.begin());
+    }
+
+    /// Collect ONLY intra-frame missing RTP sequence numbers that need RTCP Generic NACK (RFC 4585 PT=205 FMT=1).
+    /// NEVER NACKs inter-frame gaps (Discord SFU intentionally skips disposable temporal-layer frames!).
+    /// Waits 12ms before first NACK (ignores trivial UDP jitter reordering), then re-NACKs every rtt_ms up to 4 times.
+    void collectMissingSeqs(int64_t now_ms, std::vector<uint16_t>& outNacks, int64_t rtt_ms = 115) {
+        outNacks.clear();
+        if (frames_.empty()) return;
+
+        int64_t minActiveSeq = INT64_MAX;
+        for (const auto& [ts, fb] : frames_) {
+            if (fb.packets.empty()) continue;
+            int64_t fMin = fb.packets.begin()->first;
+            int64_t fMax = fb.packets.rbegin()->first;
+            if (fMin < minActiveSeq) minActiveSeq = fMin;
+
+            // If this frame starts mid-FU-A/FU (missing its first packet!), include up to 2 preceding seqs!
+            int64_t scanLo = fMin;
+            const auto& fp = fb.packets.begin()->second;
+            bool midFu = false;
+            if (!is_hevc_) {
+                if (fp.size() >= 2 && (fp[0] & 0x1F) == 28 && (fp[1] & 0x80) == 0) midFu = true;
+            } else {
+                if (fp.size() >= 3 && ((fp[0] >> 1) & 0x3F) == 49 && (fp[2] & 0x80) == 0) midFu = true;
+            }
+            if (midFu) {
+                int64_t back = fMin - 2;
+                if (last_emitted_max_seq_ >= 0 && back <= last_emitted_max_seq_) back = last_emitted_max_seq_ + 1;
+                if (back < scanLo) scanLo = back;
+            }
+            if (fMax - scanLo > 384) scanLo = fMax - 384;
+
+            for (int64_t s = scanLo; s < fMax; ++s) {
+                if (fb.packets.count(s) || empty_probe_seqs_.count(s)) {
+                    nack_state_.erase(s);
+                    continue;
+                }
+                auto& ns = nack_state_[s];
+                if (ns.first_missing_ms == 0) {
+                    ns.first_missing_ms = now_ms;
+                    continue; // wait 12ms to filter out-of-order UDP bursts
+                }
+                if (ns.count >= 4) continue;
+                bool due = (ns.count == 0) ? (now_ms - ns.first_missing_ms >= 12)
+                                           : (now_ms - ns.last_nack_ms >= rtt_ms);
+                if (due) {
+                    ns.last_nack_ms = now_ms;
+                    ns.count++;
+                    outNacks.push_back(uint16_t(s & 0xFFFF));
+                    if (outNacks.size() >= 48) break;
+                }
+            }
+            if (outNacks.size() >= 48) break;
+        }
+        // Sort NACKs ascending so RFC 4585 (PID, BLP) bitmask packs tightly
+        if (outNacks.size() > 1) {
+            std::sort(outNacks.begin(), outNacks.end());
+            outNacks.erase(std::unique(outNacks.begin(), outNacks.end()), outNacks.end());
+        }
+        // Prune stale nack entries below oldest active frame
+        int64_t pruneBefore = (minActiveSeq < INT64_MAX) ? (minActiveSeq - 4) : 0;
+        for (auto it = nack_state_.begin(); it != nack_state_.end(); ) {
+            if (it->first < pruneBefore) it = nack_state_.erase(it);
+            else ++it;
+        }
     }
 
     bool pushPacket(uint16_t seq, uint32_t rtp_ts, bool marker, const uint8_t* payload, int len,
@@ -57,6 +126,7 @@ public:
         }
 
         int64_t extSeq = unwrapSeq(seq);
+        nack_state_.erase(extSeq);
         if (last_emitted_max_seq_ >= 0 && extSeq <= last_emitted_max_seq_) {
             return false;
         }
@@ -71,8 +141,10 @@ public:
         }
 
         // Evict oldest frame by minimum extended sequence (safe across 32-bit RTP timestamp wraparound!)
+        // When RTX is enabled, hold up to 36 frames (~300-600ms at 60-120fps) so NACK+RTX retransmissions arrive before eviction!
+        const size_t maxFrames = rtx_enabled_ ? 36 : 16;
         bool overflowPli = false;
-        while (frames_.size() > 16) {
+        while (frames_.size() > maxFrames) {
             auto oldIt = findOldestFrame();
             if (!oldIt->second.packets.empty()) {
                 advanceLastEmitted(oldIt->second.packets.rbegin()->first);
@@ -141,9 +213,10 @@ public:
             bool frameComplete = fb.has_marker && (maxSeq == fb.marker_seq) && contiguousInternal && startsClean;
 
             // Fast-path: complete frame that is either contiguous with previous (when NOT awaiting keyframe) OR is a keyframe
-            // Also: if already initialized (frames_ok_ > 0) and Discord SFU/streamer ignored PLI for >= 1500ms,
-            // gracefully resume feeding complete P-frames (NVDEC error concealment + intra-refresh) instead of freezing for 60s!
-            bool graceResume = need_keyframe_ && frames_ok_ > 0 && need_kf_since_ms_ > 0 && (now_ms - need_kf_since_ms_ >= 1500);
+            // Also: if already initialized (frames_ok_ > 0) and Discord SFU/streamer ignored PLI for >= 4000ms (1500ms if RTX off),
+            // gracefully resume feeding complete P-frames instead of freezing forever, without smearing during normal RTX recovery!
+            const int64_t graceMs = rtx_enabled_ ? 4000 : 1500;
+            bool graceResume = need_keyframe_ && frames_ok_ > 0 && need_kf_since_ms_ > 0 && (now_ms - need_kf_since_ms_ >= graceMs);
             if (frameComplete && (contiguousWithPrev || need_keyframe_)) {
                 bool assembled = is_hevc_ ? assembleAnnexBHevc(fb, out.annexb) : assembleAnnexB(fb, out.annexb);
                 out.timestamp = bestIt->first;
@@ -175,24 +248,28 @@ public:
                 }
             }
 
-            // If marker packet was lost, don't stall for full timeout once a newer frame has already been waiting >=40ms
-            // (but give large 1440p/4K IDR bursts >= 15 packets extra grace so WebRTC pacing never aborts a keyframe!).
+            // If marker packet was lost, don't stall for full timeout once a newer frame has already been waiting
+            // (but give large 1440p/4K IDR bursts >= 15 packets extra grace, and when RTX is enabled give NACK 200ms!).
             bool newerFrameWaiting = false;
             bool likelyLargeIdr = need_keyframe_ && fb.packets.size() >= 15;
+            const int64_t newerWaitMs = rtx_enabled_ ? 200 : 40;
             if (!fb.has_marker && !likelyLargeIdr && frames_.size() > 1) {
                 for (auto it = frames_.begin(); it != frames_.end(); ++it) {
                     if (it != bestIt && !it->second.packets.empty() &&
                         it->second.packets.begin()->first > maxSeq &&
-                        (now_ms - it->second.first_ms >= 40)) {
+                        (now_ms - it->second.first_ms >= newerWaitMs)) {
                         newerFrameWaiting = true;
                         break;
                     }
                 }
             }
 
-            // Timeouts: wait 40ms after marker (or newer frame arrival on lost marker), or 450ms for WebRTC-paced 1440p/4K IDR keyframes!
-            int64_t maxWaitMs = need_keyframe_ ? 450 : 250;
-            bool timedOut = (fb.has_marker && (now_ms - fb.marker_ms >= 40)) || newerFrameWaiting || (now_ms - fb.first_ms >= maxWaitMs);
+            // Timeouts:
+            // - Complete frame waiting only on an inter-frame SFU gap: wait 35ms (for minor UDP reorder), NEVER 220ms!
+            // - Incomplete frame (missing intra-frame packets): wait 220ms (or 650ms for large IDR) so NACK->RTX recovers lost packets!
+            int64_t markerWaitMs = frameComplete ? 35 : (rtx_enabled_ ? (likelyLargeIdr ? 650 : 220) : 40);
+            int64_t maxWaitMs = need_keyframe_ ? (rtx_enabled_ ? 750 : 450) : (rtx_enabled_ ? 350 : 250);
+            bool timedOut = (fb.has_marker && (now_ms - fb.marker_ms >= markerWaitMs)) || newerFrameWaiting || (now_ms - fb.first_ms >= maxWaitMs);
             if (!timedOut) break;
 
             if (frameComplete) {
@@ -209,12 +286,13 @@ public:
                         frames_ok_++;
                         return true;
                     }
-                    // Discord SFU frequently drops disposable temporal-layer P-frames between clean frame boundaries
-                    // (small sequence gap <= 24 packets while the arriving frame is 100% internally intact!).
-                    // Emit it smoothly instead of locking the entire stream at 1fps waiting for an IDR!
-                    if (!need_keyframe_ && gap > 0 && gap <= 24) {
+                    // Discord SFU frequently drops disposable temporal-layer P-frames between clean frame boundaries.
+                    // On 10-15 Mbps 1080p60/1440p60 streams, 1-3 skipped P-frames is 25-96 packets!
+                    // Emit the 100% intact arriving frame smoothly (gently requesting PLI) instead of stalling to 1fps or smearing!
+                    const int64_t maxSfuGap = rtx_enabled_ ? 96 : 24;
+                    if (!need_keyframe_ && gap > 0 && gap <= maxSfuGap) {
                         frames_ok_++;
-                        want_pli = true; // gently ask for a refresh without stalling playback
+                        want_pli = true;
                         return true;
                     }
                 }
@@ -326,6 +404,9 @@ private:
         if (maxSeq > last_emitted_max_seq_) last_emitted_max_seq_ = maxSeq;
         while (!empty_probe_seqs_.empty() && *empty_probe_seqs_.begin() <= last_emitted_max_seq_) {
             empty_probe_seqs_.erase(empty_probe_seqs_.begin());
+        }
+        while (!nack_state_.empty() && nack_state_.begin()->first <= last_emitted_max_seq_) {
+            nack_state_.erase(nack_state_.begin());
         }
     }
 
@@ -468,9 +549,17 @@ private:
         return !inFu && !out.empty();
     }
 
+    struct NackEntry {
+        int64_t first_missing_ms = 0;
+        int64_t last_nack_ms = 0;
+        int count = 0;
+    };
+
     std::map<uint32_t, FrameBuf> frames_;
     std::set<int64_t> empty_probe_seqs_;
+    std::map<int64_t, NackEntry> nack_state_;
     bool is_hevc_ = false;
+    bool rtx_enabled_ = false;
     bool has_seq_ = false;
     int64_t last_ext_seq_ = -1;
     int64_t last_emitted_max_seq_ = -1;

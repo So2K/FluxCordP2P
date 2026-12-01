@@ -406,6 +406,87 @@ void testP2pAuthenticatedProbe() {
     bool okTamper = !fc::p2p::verifyProbe(pkt, 16, key, cmd, ts);
     check(okValid && okTamper, "P2P Direct UDP probe MAC authentication & tamper rejection verified");
 }
+void testVideoDepacketizerNackAndRtxRecovery() {
+    fc::VideoDepacketizer dp;
+    dp.setRtxEnabled(true);
+    fc::VideoDepacketizer::FrameOut out{};
+    bool pli = false;
+
+    auto makeIdrFu = [](int idx, int total) {
+        std::vector<uint8_t> pkt(2 + 40);
+        pkt[0] = (3 << 5) | 28;
+        uint8_t fuHdr = 5;
+        if (idx == 0) fuHdr |= 0x80;
+        if (idx == total - 1) fuHdr |= 0x40;
+        pkt[1] = fuHdr;
+        for (int k = 0; k < 40; ++k) pkt[2 + k] = uint8_t((idx + k) & 0xFF);
+        return pkt;
+    };
+
+    const int N = 100;
+    for (int i = 0; i < N; ++i) {
+        if (i == 0 || i == 42 || i == 98) continue;
+        auto p = makeIdrFu(i, N);
+        dp.pushPacket(uint16_t(1000 + i), 90000, i == N - 1, p.data(), int(p.size()), 1000 + i / 2, out, pli);
+    }
+
+    std::vector<uint16_t> nacks;
+    dp.collectMissingSeqs(1050, nacks, 115);
+    bool noImmediateSpam = nacks.empty();
+    dp.collectMissingSeqs(1065, nacks, 115);
+    bool has1000 = std::find(nacks.begin(), nacks.end(), uint16_t(1000)) != nacks.end();
+    bool has1042 = std::find(nacks.begin(), nacks.end(), uint16_t(1042)) != nacks.end();
+    bool has1098 = std::find(nacks.begin(), nacks.end(), uint16_t(1098)) != nacks.end();
+    check(noImmediateSpam && has1000 && has1042 && has1098,
+          "RTCP NACK detects lost start/mid/end packets of 100-packet 1080p IDR after 12ms jitter guard");
+
+    auto p0 = makeIdrFu(0, N);
+    auto p42 = makeIdrFu(42, N);
+    auto p98 = makeIdrFu(98, N);
+    dp.pushPacket(1000, 90000, false, p0.data(), int(p0.size()), 1175, out, pli);
+    dp.pushPacket(1042, 90000, false, p42.data(), int(p42.size()), 1176, out, pli);
+    bool emitted = dp.pushPacket(1098, 90000, false, p98.data(), int(p98.size()), 1177, out, pli);
+    check(emitted && out.is_keyframe && !dp.needKeyframe() && dp.framesDropped() == 0,
+          "RTX retransmission recovers 100-packet 1080p IDR keyframe 110ms later with 0 drops");
+
+    uint8_t key[32]{};
+    for (int i = 0; i < 32; ++i) key[i] = uint8_t(0xA0 + i);
+    uint8_t compound[28]{};
+    compound[0] = 0x81; compound[1] = 205; compound[2] = 0; compound[3] = 3;
+    compound[4] = 0x11; compound[5] = 0x22; compound[6] = 0x33; compound[7] = 0x44;
+    compound[8] = 0x55; compound[9] = 0x66; compound[10] = 0x77; compound[11] = 0x88;
+    compound[12] = uint8_t(500 >> 8); compound[13] = uint8_t(500 & 0xFF);
+    compound[14] = 0x00; compound[15] = 0x05;
+    compound[16] = 0x81; compound[17] = 206; compound[18] = 0; compound[19] = 2;
+    compound[20] = 0x11; compound[21] = 0x22; compound[22] = 0x33; compound[23] = 0x44;
+    compound[24] = 0x55; compound[25] = 0x66; compound[26] = 0x77; compound[27] = 0x88;
+
+    uint8_t wire[8 + 20 + 16 + 4]{};
+    std::memcpy(wire, compound, 8);
+    uint8_t nonce[24]{};
+    uint32_t ctr = 77;
+    std::memcpy(nonce, &ctr, 4);
+    unsigned long long clen = 0;
+    crypto_aead_xchacha20poly1305_ietf_encrypt(wire + 8, &clen, compound + 8, 20, wire, 8, nullptr, nonce, key);
+    std::memcpy(wire + 8 + clen, &ctr, 4);
+
+    bool gotPli = false;
+    std::vector<uint16_t> parsedNacks;
+    bool okRtcp = fc::VoiceTransport::decryptAndParseRtcp(wire, int(8 + clen + 4), key, true, gotPli, parsedNacks);
+    check(okRtcp && gotPli && parsedNacks.size() == 3 &&
+          parsedNacks[0] == 500 && parsedNacks[1] == 501 && parsedNacks[2] == 503,
+          "Encrypted compound RTCP Generic NACK (PT=205 PID+BLP) + PLI (PT=206) decoded exact");
+
+    uint8_t pSlice[5] = { 0x41, 0x9A, 0x22, 0x33, 0x44 };
+    dp.pushPacket(1135, 93000, true, pSlice, sizeof(pSlice), 1200, out, pli);
+    nacks.clear();
+    dp.collectMissingSeqs(1200, nacks, 115);
+    dp.collectMissingSeqs(1220, nacks, 115);
+    bool zeroInterFrameNacks = nacks.empty();
+    bool emittedCleanly = dp.tryEmit(1240, out, pli);
+    check(zeroInterFrameNacks && emittedCleanly && !dp.needKeyframe(),
+          "35-packet high-bitrate SFU inter-frame skip emits in 35ms with 0 NACK spam and no keyframe lock");
+}
 } // namespace
 
 int main() {
@@ -415,6 +496,7 @@ int main() {
     testVideoDepacketizerReorderAndLoss();
     testVideoDepacketizerOverflowAndRfc6184Guards();
     testVideoDepacketizerHevcRfc7798();
+    testVideoDepacketizerNackAndRtxRecovery();
     testP2pAuthenticatedProbe();
     testAeadRtpPaddingAndEncryptedRtcpPli();
     testOutboundGoLiveDaveInit();
