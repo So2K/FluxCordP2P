@@ -34,7 +34,6 @@ struct FluxP2PApp: App {
                 .frame(minWidth: 940, minHeight: 580)
                 .preferredColorScheme(.dark)
         }
-        .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .newItem) {}
         }

@@ -61,17 +61,17 @@ enum P2PCrypto {
 
     /// Returns ciphertext || tag(16).
     static func seal(key: [UInt8], nonce24: [UInt8], plain: Data, aad: Data) -> Data? {
-        guard let (k, n) = split(key: key, nonce24: nonce24),
-              let box = try? ChaChaPoly.seal(plain, using: k, nonce: n, authenticating: aad) else { return nil }
+        guard let kn = split(key: key, nonce24: nonce24),
+              let box = try? ChaChaPoly.seal(plain, using: kn.0, nonce: kn.1, authenticating: aad) else { return nil }
         return box.ciphertext + box.tag
     }
 
     /// `cipherAndTag` = ciphertext || tag(16).
     static func open(key: [UInt8], nonce24: [UInt8], cipherAndTag: Data, aad: Data) -> Data? {
-        guard cipherAndTag.count >= 16, let (k, n) = split(key: key, nonce24: nonce24) else { return nil }
+        guard cipherAndTag.count >= 16, let kn = split(key: key, nonce24: nonce24) else { return nil }
         let ct = cipherAndTag.prefix(cipherAndTag.count - 16)
         let tag = cipherAndTag.suffix(16)
-        guard let box = try? ChaChaPoly.SealedBox(nonce: n, ciphertext: ct, tag: tag) else { return nil }
-        return try? ChaChaPoly.open(box, using: k, authenticating: aad)
+        guard let box = try? ChaChaPoly.SealedBox(nonce: kn.1, ciphertext: ct, tag: tag) else { return nil }
+        return try? ChaChaPoly.open(box, using: kn.0, authenticating: aad)
     }
 }

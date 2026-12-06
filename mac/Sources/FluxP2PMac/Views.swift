@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct RootView: View {
     @EnvironmentObject var hub: Hub
@@ -636,9 +637,9 @@ struct AttachmentView: View {
 
     var body: some View {
         if a.isImage, let u = hub.fileURL(a.url) {
-            let (w, h) = fit(a.width, a.height)
+            let sz = fit(a.width, a.height)
             AsyncImage(url: u) { img in img.resizable().scaledToFit() } placeholder: { Theme.bgSide }
-                .frame(width: w, height: h).cornerRadius(6)
+                .frame(width: sz.0, height: sz.1).cornerRadius(6)
                 .onTapGesture { NSWorkspace.shared.open(u) }
         } else if let u = hub.fileURL(a.url) {
             HStack(spacing: 10) {

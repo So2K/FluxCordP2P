@@ -190,17 +190,17 @@ final class Hub: ObservableObject {
         ]
         if !LoginSettings.avatar.isEmpty { auth["avatar"] = LoginSettings.avatar }
         sendRaw(auth, on: t)
-        var gotFirst = false
+        let gotFirst = Flag()
         // If nothing arrives quickly, try the next host.
         DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
-            guard let self, gen == self.generation, !gotFirst, self.task === t else { return }
+            guard let self, gen == self.generation, !gotFirst.v, self.task === t else { return }
             self.tryHost(idx + 1, gen: gen)
         }
         receive(t, gen: gen) { first in
-            if first { gotFirst = true }
+            if first { gotFirst.v = true }
         } onFail: { [weak self] in
             guard let self, gen == self.generation, self.task === t else { return }
-            if !gotFirst { self.tryHost(idx + 1, gen: gen) } else { self.connectionLost(gen: gen) }
+            if !gotFirst.v { self.tryHost(idx + 1, gen: gen) } else { self.connectionLost(gen: gen) }
         }
     }
 
@@ -438,8 +438,8 @@ final class Hub: ObservableObject {
         req.httpMethod = "POST"
         req.setValue(P2PCrypto.hmacHex(key: aeadKey, "fluxp2p-upload-v1"), forHTTPHeaderField: "X-Room-Auth")
         req.timeoutInterval = 120
-        var w = 0, h = 0
-        if let img = NSImage(data: data), let rep = img.representations.first { w = rep.pixelsWide; h = rep.pixelsHigh }
+        let rep = NSImage(data: data)?.representations.first
+        let w = rep?.pixelsWide ?? 0, h = rep?.pixelsHigh ?? 0
         let ctype = UTTypeHelper.mime(for: url)
         session.uploadTask(with: req, from: data) { [weak self] body, _, _ in
             guard let body, let j = (try? JSONSerialization.jsonObject(with: body)) as? JSON, j.b("ok") else { return }
@@ -549,6 +549,8 @@ final class Hub: ObservableObject {
         if voiceChannel == nil { audio.stop() }
     }
 }
+
+final class Flag: @unchecked Sendable { var v = false }
 
 enum UTTypeHelper {
     static func mime(for url: URL) -> String {

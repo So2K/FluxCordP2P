@@ -1,6 +1,7 @@
 import AVFoundation
 import COpus
 import Foundation
+import os
 
 let kRate = 48000
 let kFrame = 960 // 20 ms @ 48 kHz, same as native/src/VoiceEngine.cpp
@@ -18,7 +19,7 @@ final class OpusEncoderBox {
     /// `pcm` = kFrame interleaved stereo floats.
     func encode(_ pcm: [Float]) -> Data? {
         var out = [UInt8](repeating: 0, count: 1400)
-        let n = pcm.withUnsafeBufferPointer { p in opus_encode_float(enc, p.baseAddress, Int32(kFrame), &out, 1400) }
+        let n = pcm.withUnsafeBufferPointer { p in opus_encode_float(enc, p.baseAddress!, Int32(kFrame), &out, 1400) }
         return n > 0 ? Data(out[0..<Int(n)]) : nil
     }
 }
@@ -36,7 +37,7 @@ final class OpusDecoderBox {
     func decode(_ data: Data) -> [Float] {
         let n: Int32 = data.withUnsafeBytes { raw in
             pcm.withUnsafeMutableBufferPointer { out in
-                opus_decode_float(dec, raw.bindMemory(to: UInt8.self).baseAddress, Int32(data.count), out.baseAddress, 5760, 0)
+                opus_decode_float(dec, raw.bindMemory(to: UInt8.self).baseAddress, Int32(data.count), out.baseAddress!, 5760, 0)
             }
         }
         return n > 0 ? Array(pcm[0..<Int(n) * 2]) : []
@@ -44,7 +45,7 @@ final class OpusDecoderBox {
 
     /// Packet loss concealment for one missing frame.
     func conceal() -> [Float] {
-        let n = pcm.withUnsafeMutableBufferPointer { out in opus_decode_float(dec, nil, 0, out.baseAddress, Int32(kFrame), 0) }
+        let n = pcm.withUnsafeMutableBufferPointer { out in opus_decode_float(dec, nil, 0, out.baseAddress!, Int32(kFrame), 0) }
         return n > 0 ? Array(pcm[0..<Int(n) * 2]) : []
     }
 }
