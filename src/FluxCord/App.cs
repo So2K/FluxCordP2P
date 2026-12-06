@@ -116,15 +116,23 @@ public static unsafe class App
     {
         try
         {
-            if (aggressive) Gfx.ShrinkForSleep();
-            Gfx.TrimMemory(aggressive);
+            if (!aggressive)
+            {
+                // Visible window: drop caches only. Emptying the working set here (SetProcessWorkingSetSize -1,-1)
+                // paged the whole app out while the user was using it, so the next click or minimize stalled on page-ins.
+                Gfx.TrimMemory(false);
+                GC.Collect(2, GCCollectionMode.Optimized, blocking: false);
+                return;
+            }
+            Gfx.ShrinkForSleep();
+            Gfx.TrimMemory(true);
             System.Runtime.GCSettings.LargeObjectHeapCompactionMode = System.Runtime.GCLargeObjectHeapCompactionMode.CompactOnce;
             GC.Collect(2, GCCollectionMode.Aggressive, blocking: true, compacting: true);
             GC.WaitForPendingFinalizers();
             GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
             nint proc = W.GetCurrentProcess();
             W.SetProcessWorkingSetSize(proc, -1, -1);
-            if (aggressive) W.K32EmptyWorkingSet(proc);
+            W.K32EmptyWorkingSet(proc);
         }
         catch { }
     }
@@ -357,14 +365,26 @@ public static unsafe class App
         SaveWindowBoundsIfNormal();
         _wasZoomedBeforeHide = W.IsZoomed(Hwnd);
         _hiddenToTray = true;
-        _tracking = false;
-        UI.CancelDrag();
-        UI.MX = UI.MY = -1;
+        ResetPointerState();
         W.KillTimer(Hwnd, 1);
         if (!_trayAdded) AddOrUpdateTrayIcon(false);
         W.ShowWindow(Hwnd, W.SW_HIDE);
         SyncPowerAndTimerState();
-        TrimProcessMemory(aggressive: true);
+        ScheduleMemoryTrim(HiddenTrimDelayMs);
+    }
+
+    // Full GC + EmptyWorkingSet froze the UI thread right when the window was minimized and made the next
+    // restore page everything back in, so a quick taskbar click looked ignored (and a second click minimized again).
+    // Trim only after the window has stayed hidden for a while.
+    private const uint HiddenTrimDelayMs = 45000;
+
+    private static void ResetPointerState()
+    {
+        _tracking = false;
+        _lastMouseRawX = _lastMouseRawY = int.MinValue;
+        UI.CancelDrag();
+        UI.Down = false;
+        UI.MX = UI.MY = -1;
     }
 
     public static void RestoreFromTray()
@@ -373,15 +393,33 @@ public static unsafe class App
         bool wasHidden = _hiddenToTray || !W.IsWindowVisible(Hwnd) || W.IsIconic(Hwnd);
         _hiddenToTray = false;
         SyncPowerAndTimerState();
-        if (wasHidden)
-        {
-            int cmd = _wasZoomedBeforeHide ? W.SW_MAXIMIZE : W.SW_SHOWNORMAL;
-            W.ShowWindow(Hwnd, cmd);
-        }
+        if (W.IsIconic(Hwnd))
+            W.ShowWindow(Hwnd, 9 /*SW_RESTORE: back to maximized if it was*/);
+        else if (wasHidden)
+            W.ShowWindow(Hwnd, _wasZoomedBeforeHide ? W.SW_MAXIMIZE : W.SW_SHOWNORMAL);
         Gfx.RestoreFromSleep();
-        W.SetForegroundWindow(Hwnd);
+        BringToFront();
         Invalidate();
         Render();
+    }
+
+    private static void BringToFront()
+    {
+        if (W.SetForegroundWindow(Hwnd)) return;
+        // Foreground lock: borrow the input queue of the current foreground thread for one call.
+        nint fg = W.GetForegroundWindow();
+        uint fgThread = fg != 0 ? W.GetWindowThreadProcessId(fg, null) : 0;
+        uint me = W.GetCurrentThreadId();
+        if (fgThread != 0 && fgThread != me && W.AttachThreadInput(me, fgThread, true))
+        {
+            W.BringWindowToTop(Hwnd);
+            W.SetForegroundWindow(Hwnd);
+            W.AttachThreadInput(me, fgThread, false);
+        }
+        else
+        {
+            W.FlashWindow(Hwnd, true);
+        }
     }
 
     private static void ShowTrayContextMenu()
@@ -464,6 +502,7 @@ public static unsafe class App
             nint existing = W.FindWindowW("FluxCordP2PMain", null);
             if (existing != 0 && _wmActivateExisting != 0)
             {
+                W.AllowSetForegroundWindow(-1 /*ASFW_ANY*/);
                 W.PostMessageW(existing, _wmActivateExisting, 0, 0);
                 return 0;
             }
@@ -561,7 +600,8 @@ public static unsafe class App
         }
         else
         {
-            W.ShowWindow(Hwnd, W.SW_SHOWNORMAL);
+            // --no-activate: visual test runs open the window without stealing focus from the user
+            W.ShowWindow(Hwnd, Environment.GetCommandLineArgs().Contains("--no-activate") ? 4 : W.SW_SHOWNORMAL);
         }
 
         SyncPowerAndTimerState();
@@ -616,6 +656,24 @@ public static unsafe class App
         W.SetWindowTextW(_chatEdit, text);
         W.SetFocus(_chatEdit);
         W.SendMessageW(_chatEdit, 0x00B1 /*EM_SETSEL*/, (nuint)text.Length, text.Length);
+    }
+
+    /// <summary>Caret (selection end) inside the composer EDIT.</summary>
+    public static int GetChatCaret()
+    {
+        if (_chatEdit == 0) return 0;
+        uint s = 0, e = 0;
+        W.SendMessageW(_chatEdit, 0x00B0 /*EM_GETSEL*/, (nuint)(&s), (nint)(&e));
+        return (int)e;
+    }
+
+    /// <summary>Replace [start,end) of the composer text and put the caret after the insert.</summary>
+    public static void ReplaceChatRange(int start, int end, string text)
+    {
+        if (_chatEdit == 0) return;
+        W.SendMessageW(_chatEdit, 0x00B1 /*EM_SETSEL*/, (nuint)start, end);
+        fixed (char* p = text + "\0") W.SendMessageW(_chatEdit, 0x00C2 /*EM_REPLACESEL*/, 1, (nint)p);
+        W.SetFocus(_chatEdit);
     }
 
     public static void AppendChatInputText(string suffix)
@@ -844,6 +902,12 @@ public static unsafe class App
                 W.SendMessageW(hwnd, 0x00B1 /*EM_SETSEL*/, 0, -1);
                 return 0;
             }
+            if (msg == W.WM_KEYDOWN && Shell.OnComposerKey((int)w))
+                return 0;
+            if (msg == W.WM_CHAR && (int)w == 9)
+                return 0;
+            if (msg == W.WM_KEYUP || msg == W.WM_CHAR)
+                Invalidate();
             if (msg == W.WM_KEYDOWN && (int)w == W.VK_K && W.KeyDown(W.VK_CONTROL))
             {
                 Shell.ToggleQuickSwitch();
@@ -1077,8 +1141,9 @@ public static unsafe class App
                     if ((int)w == 1 /*SIZE_MINIMIZED*/ || W.IsIconic(hwnd))
                     {
                         W.KillTimer(hwnd, 1);
+                        ResetPointerState();
                         SyncPowerAndTimerState();
-                        TrimProcessMemory(aggressive: true);
+                        ScheduleMemoryTrim(HiddenTrimDelayMs);
                         return 0;
                     }
                     SyncPowerAndTimerState();
@@ -1142,6 +1207,11 @@ public static unsafe class App
                     uint ev = (uint)(l.ToInt64() & 0xFFFF);
                     if (ev is W.WM_LBUTTONUP or W.WM_LBUTTONDBLCLK)
                         RestoreFromTray();
+                    else if (ev == 0x405) // NIN_BALLOONUSERCLICK: open the chat the notification came from
+                    {
+                        RestoreFromTray();
+                        Shell.OpenPendingNotificationTarget();
+                    }
                     else if (ev is W.WM_RBUTTONUP or W.WM_CONTEXTMENU)
                         ShowTrayContextMenu();
                     return 0;

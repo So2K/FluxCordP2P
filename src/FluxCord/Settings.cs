@@ -47,6 +47,7 @@ public sealed class FluxSettings
     public Dictionary<string, float> UserVolumes { get; set; } = new();
     public Dictionary<string, float> StreamVolumes { get; set; } = new();
     public Dictionary<string, bool> StreamMuted { get; set; } = new();
+    public List<string> RecentEmoji { get; set; } = new();
 
     // P2P + Jetson Orin Nano Identity & Room Config
     public string P2pUserId { get; set; } = "";
@@ -217,7 +218,7 @@ public static class SettingsStore
         s.WindowWidth = Math.Clamp(s.WindowWidth, 860, 3840);
         s.WindowHeight = Math.Clamp(s.WindowHeight, 560, 2160);
         s.StreamFps = Math.Clamp(s.StreamFps, 15, 120);
-        s.StreamBitrateKbps = Math.Clamp(s.StreamBitrateKbps, 1000, 35000);
+        s.StreamBitrateKbps = Math.Clamp(s.StreamBitrateKbps, 1000, 25000);
         s.StreamCodec = (int)VideoCodec.H264;
     }
 

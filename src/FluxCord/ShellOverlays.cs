@@ -672,54 +672,6 @@ public static unsafe partial class Shell
         }
     }
 
-    // ---------------- 4. User Right-Click Context Menu ----------------
-
-    private static void DrawUserContextMenu()
-    {
-        if (_ctxUser == null) return;
-        var vm = _ctxUser;
-        var dc = DiscordClient.Instance;
-        var menu = new R(_ctxX, _ctxY, 244, vm.SelfStream ? 202 : 168);
-        _overlayCutouts.Add(menu);
-
-        if ((UI.Pressed || UI.RightClicked) && !menu.Contains(UI.MX, UI.MY))
-        { _ctxUser = null; return; }
-
-        Gfx.FillRect(menu, 0xFA14151B, 10);
-        Gfx.StrokeRect(menu, Th.Border, 1, 10);
-
-        Gfx.DrawText(vm.Username, new R(menu.X + 14, menu.Y + 10, menu.W - 28, 20), 13.5f, Th.Text, 700);
-        Gfx.FillRect(new R(menu.X + 10, menu.Y + 34, menu.W - 20, 1), Th.Border);
-
-        float volPct = dc.GetUserVolume(vm.UserId) * 100f;
-        if (UI.Slider(UI.Id("ctx_vol"), new R(menu.X + 14, menu.Y + 42, menu.W - 28, 38), "Громкость пользователя", ref volPct, 0f, 200f, "%"))
-            dc.SetUserVolume(vm.UserId, volPct / 100f);
-
-        bool isMuted = volPct < 1f;
-        if (UI.Toggle(UI.Id("ctx_mute"), new R(menu.X + 8, menu.Y + 86, menu.W - 16, 30), "Заглушить", isMuted))
-            dc.SetUserVolume(vm.UserId, isMuted ? 1.0f : 0.0f);
-
-        float by = menu.Y + 124;
-        if (vm.SelfStream)
-        {
-            if (UI.Button(UI.Id("ctx_watch"), new R(menu.X + 10, by, menu.W - 20, 30), "Смотреть стрим", Th.Brand, Th.Text, 6, 12.5f))
-            {
-                _inVoiceStage = true;
-                _ = dc.WatchStreamAsync(_ctxGuildId, vm.ChannelId, vm.UserId, vm.Username, focusImmediately: true, selfMute: _muted, selfDeaf: _deafened);
-                _ctxUser = null;
-                return;
-            }
-            by += 36;
-        }
-
-        if (UI.Button(UI.Id("ctx_id"), new R(menu.X + 10, by, menu.W - 20, 28), "Копировать ID пользователя", Th.Card, Th.Sub, 6, 12))
-        {
-            W.CopyText(App.Hwnd, vm.UserId);
-            Toast("ID скопирован: " + vm.UserId);
-            _ctxUser = null;
-        }
-    }
-
     // ---------------- 5. 2-Pane Discord Settings Modal (exact match to f_008.jpg & f_009.jpg!) ----------------
 
     private static void DrawSettingsOverlay(R r)
@@ -997,7 +949,7 @@ public static unsafe partial class Shell
             y += 48;
 
             float kbps = s.StreamBitrateKbps / 1000f;
-            if (UI.Slider(UI.Id("s_br"), new R(px, y, pw, 40), "Битрейт трансляции", ref kbps, 4f, 35f, " Мбит/с"))
+            if (UI.Slider(UI.Id("s_br"), new R(px, y, pw, 40), "Макс. битрейт (сам снижается при потерях)", ref kbps, 4f, 25f, " Мбит/с"))
             { s.StreamBitrateKbps = (int)(kbps * 1000f); changed = true; }
             y += 52;
 
@@ -1467,7 +1419,7 @@ public static unsafe partial class Shell
     private static void DrawStatusPopup()
     {
         var dc = DiscordClient.Instance;
-        float w = 244, h = 352;
+        float w = 244, h = 392;
         var pop = new R(RailW + 8, Gfx.H - 68 - h, w, h);
         _overlayCutouts.Add(pop);
         if ((UI.Pressed || UI.RightClicked) && !pop.Contains(UI.MX, UI.MY))
@@ -1476,7 +1428,19 @@ public static unsafe partial class Shell
         Gfx.FillRect(pop, 0xFA14151B, 10);
         Gfx.StrokeRect(pop, Th.Border, 1, 10);
         Gfx.DrawText(dc.Me.DisplayName, new R(pop.X + 12, pop.Y + 10, pop.W - 24, 18), 13f, Th.Text, 700);
-        Gfx.FillRect(new R(pop.X + 10, pop.Y + 34, pop.W - 20, 1), Th.Border);
+        var csr = new R(pop.X + 8, pop.Y + 34, pop.W - 16, 34);
+        bool csh = UI.Hover(csr);
+        if (csh) Gfx.FillRect(csr, Th.Hover, 6);
+        string csLabel = string.IsNullOrEmpty(dc.Me.CustomStatus) && string.IsNullOrEmpty(dc.CustomStatusEmoji)
+            ? "☺  Задать свой статус" : ((dc.CustomStatusEmoji.Length > 0 ? dc.CustomStatusEmoji + "  " : "") + dc.Me.CustomStatus);
+        Gfx.DrawText(csLabel, new R(csr.X + 8, csr.Y + 9, csr.W - 40, 18), 12.5f, csh ? Th.Text : Th.Sub, 500);
+        if (!string.IsNullOrEmpty(dc.Me.CustomStatus) || dc.CustomStatusEmoji.Length > 0)
+        {
+            if (UI.Button(UI.Id("st_csclr"), new R(csr.Right - 26, csr.Y + 7, 20, 20), "✕", Th.Card, Th.Sub, 10, 10))
+            { _ = dc.SetCustomStatusAsync("", ""); return; }
+        }
+        if (UI.Click(UI.Id("st_cs"), new R(csr.X, csr.Y, csr.W - 30, csr.H))) { OpenCustomStatus(); return; }
+        Gfx.FillRect(new R(pop.X + 10, pop.Y + 72, pop.W - 20, 1), Th.Border);
 
         (string Key, string Label, uint Dot)[] sts =
         [
@@ -1485,7 +1449,7 @@ public static unsafe partial class Shell
             ("dnd", "Не беспокоить", Th.Red),
             ("invisible", "Невидимый", Th.Dim)
         ];
-        float y = pop.Y + 42;
+        float y = pop.Y + 78;
         for (int i = 0; i < sts.Length; i++)
         {
             bool sel = dc.Me.Status == sts[i].Key;
@@ -1546,40 +1510,6 @@ public static unsafe partial class Shell
     }
 
     // ---------------- 10. Quick Emoji Picker, Pinned Messages & Full-Screen Image Lightbox ----------------
-
-    private static void DrawEmojiPicker()
-    {
-        float w = 264, h = 198;
-        var pop = new R(Math.Clamp(_chatInputRect.Right - w + 42, RailW + SideW + 8, Gfx.W - w - 12), _chatInputRect.Y - h - 10, w, h);
-        _overlayCutouts.Add(pop);
-        if ((UI.Pressed || UI.RightClicked) && !pop.Contains(UI.MX, UI.MY))
-        { _showEmojiPicker = false; return; }
-
-        Gfx.FillRect(pop, 0xFA14151B, 10);
-        Gfx.StrokeRect(pop, Th.Border, 1, 10);
-        Gfx.DrawText("Эмодзи", new R(pop.X + 12, pop.Y + 8, 140, 16), 12f, Th.Sub, 700);
-
-        string[] emojis =
-        [
-            "😀", "😂", "🥹", "😎", "🤔", "😭", "😡", "🤯",
-            "👍", "👎", "🔥", "❤️", "💀", "👀", "⚡", "🎉",
-            "🎮", "🎧", "🎤", "💻", "🚀", "✅", "❌", "💯"
-        ];
-        float sx = pop.X + 10, sy = pop.Y + 30;
-        for (int i = 0; i < emojis.Length; i++)
-        {
-            int col = i % 8, row = i / 8;
-            var er = new R(sx + col * 30.5f, sy + row * 34f, 28, 30);
-            if (UI.Hover(er)) Gfx.FillRect(er, Th.Hover, 6);
-            Gfx.DrawText(emojis[i], new R(er.X, er.Y + 4, er.W, 22), 16, Th.Text, 400, 1);
-            if (UI.Click(UI.Id("emo_pick", i), er))
-            {
-                App.AppendChatInputText(emojis[i]);
-                _showEmojiPicker = false;
-                return;
-            }
-        }
-    }
 
     private static void DrawPinnedPopup()
     {
@@ -1663,96 +1593,6 @@ public static unsafe partial class Shell
             _lightboxUrl = null;
     }
 
-    // ---------------- 11. Discord User Profile Popout Card ----------------
-
-    private static void DrawUserProfilePopup()
-    {
-        if (string.IsNullOrEmpty(_profileUserId)) return;
-        var dc = DiscordClient.Instance;
-        string uid = _profileUserId;
-        dc.Users.TryGetValue(uid, out var user);
-        string nick = !string.IsNullOrEmpty(_profileGuildId) && dc.GuildNicks.TryGetValue(_profileGuildId + ":" + uid, out var nk) ? nk : "";
-        string display = !string.IsNullOrEmpty(nick) ? nick : (user?.DisplayName ?? (uid == dc.Me.Id ? dc.Me.DisplayName : "Пользователь"));
-        string uname = user?.Username ?? (uid == dc.Me.Id ? dc.Me.Username : uid);
-        string? avUrl = user?.AvatarUrl ?? (uid == dc.Me.Id ? dc.Me.AvatarUrl : null);
-        string status = uid == dc.Me.Id ? dc.Me.Status : (user?.Status ?? "offline");
-
-        bool inVoice = false;
-        if (!string.IsNullOrEmpty(_profileGuildId) && _profileGuildId != "@me")
-        {
-            DiscordGuild? g;
-            lock (dc.Guilds) g = dc.Guilds.FirstOrDefault(x => x.Id == _profileGuildId);
-            if (g != null) lock (g.VoiceStates) inVoice = g.VoiceStates.ContainsKey(uid);
-        }
-        else if (!string.IsNullOrEmpty(dc.ConnectedVoiceChannelId) && dc.DmCalls.TryGetValue(dc.ConnectedVoiceChannelId, out var dmCall))
-        {
-            lock (dmCall) inVoice = dmCall.VoiceStates.ContainsKey(uid);
-        }
-
-        float w = 282, h = inVoice && uid != dc.Me.Id ? 276 : 230;
-        float x = Math.Clamp(_profileX, RailW + 8, Gfx.W - w - 12);
-        float y = Math.Clamp(_profileY, TopH + 8, Gfx.H - h - 12);
-        var card = new R(x, y, w, h);
-        _overlayCutouts.Add(card);
-
-        if ((UI.Pressed || UI.RightClicked) && !card.Contains(UI.MX, UI.MY))
-        { _profileUserId = null; return; }
-
-        Gfx.FillRect(card, 0xFA14151B, 12);
-        Gfx.StrokeRect(card, Th.Border, 1, 12);
-
-        // Dominant-color banner header
-        uint banner = ImageCache.GetCardColor(avUrl, uid);
-        Gfx.FillRect(new R(card.X + 1, card.Y + 1, card.W - 2, 54), banner, 11);
-
-        var av = ImageCache.Get(avUrl, 128, ImgMask.Circle);
-        var avr = new R(card.X + 16, card.Y + 24, 60, 60);
-        Gfx.FillCircle(avr.X + 30, avr.Y + 30, 33, 0xFA14151B);
-        if (av != null) Gfx.DrawBitmap(av, avr);
-        else { Gfx.FillCircle(avr.X + 30, avr.Y + 30, 30, Th.Brand); Gfx.DrawText(FirstGrapheme(display), new R(avr.X, avr.Y + 16, 60, 28), 22, 0xFFFFFFFF, 700, 1); }
-
-        uint dot = status switch { "online" => Th.Green, "idle" => Th.Amber, "dnd" => Th.Red, _ => Th.Dim };
-        Gfx.FillCircle(avr.Right - 8, avr.Bottom - 8, 8.5f, 0xFA14151B);
-        Gfx.FillCircle(avr.Right - 8, avr.Bottom - 8, 6f, dot);
-
-        Gfx.DrawText(display, new R(card.X + 16, card.Y + 92, card.W - 32, 22), 16, Th.Text, 700);
-        Gfx.DrawText($"@{uname}", new R(card.X + 16, card.Y + 114, card.W - 32, 16), 12, Th.Sub);
-        Gfx.FillRect(new R(card.X + 14, card.Y + 136, card.W - 28, 1), Th.Border);
-
-        float by = card.Y + 144;
-        if (inVoice && uid != dc.Me.Id)
-        {
-            float vol = dc.GetUserVolume(uid) * 100f;
-            if (UI.Slider(UI.Id("prof_vol"), new R(card.X + 16, by, card.W - 32, 38), "Громкость в голосовом", ref vol, 0f, 200f, "%"))
-                dc.SetUserVolume(uid, vol / 100f);
-            by += 44;
-        }
-
-        if (uid != dc.Me.Id)
-        {
-            if (UI.Button(UI.Id("prof_dm"), new R(card.X + 14, by, card.W - 28, 32), "💬 Написать в ЛС", Th.Brand, 0xFFFFFFFF, 6, 12.5f))
-            {
-                _profileUserId = null; _showFriendsView = false; _inVoiceStage = false;
-                _ = ShellAsync.OpenDmAsync(uid);
-                return;
-            }
-            by += 38;
-        }
-
-        float bw2 = (card.W - 34) * 0.5f;
-        if (UI.Button(UI.Id("prof_ment"), new R(card.X + 14, by, bw2, 28), "Упомянуть", Th.Card, Th.Text, 6, 12))
-        {
-            App.AppendChatInputText($"<@{uid}> ");
-            _profileUserId = null;
-            return;
-        }
-        if (UI.Button(UI.Id("prof_id"), new R(card.X + 20 + bw2, by, bw2, 28), "Копир. ID", Th.Card, Th.Sub, 6, 12))
-        {
-            W.CopyText(App.Hwnd, uid);
-            Toast("ID скопирован: " + uid);
-            _profileUserId = null;
-        }
-    }
     private static bool _showP2pRoomModal;
     private static string _p2pRoomCode = "";
 

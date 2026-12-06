@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $root = 'C:\Users\User\Projects\FluxCordP2P'
-$ver = '2.3.12'
+$ver = '2.3.13'
 $vcvars = 'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat'
 
 Write-Host "[1/5] Publishing FluxCordP2P v$ver (NativeAOT Release win-x64)..." -ForegroundColor Cyan
@@ -70,6 +70,17 @@ if (Test-Path $lapkiZip) { Remove-Item $lapkiZip -Force }
 Compress-Archive -Path "$lapkiDir\*" -DestinationPath $lapkiZip -CompressionLevel Optimal
 Build-SfxInstaller $stubExe $lapkiZip "$root\dist\FluxCordP2P-Setup-Lapki.exe"
 Remove-Item $lapkiZip -Force
+
+# Friends personalized stage + Setup: room key and hosts preset, no nickname (Windows user name, change with /nick)
+$friendsDir = "$root\dist\stage_friends"
+if (Test-Path $friendsDir) { Remove-Item $friendsDir -Recurse -Force }
+Copy-Item "$root\dist\stage_clean" $friendsDir -Recurse -Force
+@{ RoomSecret = $secret; HostList = $hosts; AutoConnect = $true } | ConvertTo-Json | Set-Content "$friendsDir\p2p_preset.json" -Encoding UTF8
+$friendsZip = "$root\dist\stage_friends.zip"
+if (Test-Path $friendsZip) { Remove-Item $friendsZip -Force }
+Compress-Archive -Path "$friendsDir\*" -DestinationPath $friendsZip -CompressionLevel Optimal
+Build-SfxInstaller $stubExe $friendsZip "$root\dist\FluxCordP2P-Setup-Friends.exe"
+Remove-Item $friendsZip -Force
 
 # Update live dist\FluxCordP2P folder if not locked (otherwise user can run Setup-So2K.exe)
 Write-Host "[4/5] Computing SHA-256 checksums..." -ForegroundColor Cyan

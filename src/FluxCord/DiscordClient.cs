@@ -35,7 +35,7 @@ public sealed class WatchSession
 /// - XChaCha20-Poly1305 E2EE Media + Automatic 0-Hop Direct UDP P2P Hole-Punching + Jetson Orin Relay
 /// - Zero-Config Internet Traversal via AES-256-GCM Encrypted Rendezvous + Cone-NAT Port Punching
 /// </summary>
-public sealed class DiscordClient
+public sealed partial class DiscordClient
 {
     public static readonly DiscordClient Instance = new();
 
