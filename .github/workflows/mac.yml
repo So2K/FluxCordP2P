@@ -1,0 +1,60 @@
+name: macOS build
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'mac/**'
+      - '.github/workflows/mac.yml'
+
+jobs:
+  build:
+    runs-on: macos-14
+    timeout-minutes: 30
+    env:
+      VERSION: 1.0.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install opus
+        run: brew install opus
+
+      - name: Build (arm64, release)
+        working-directory: mac
+        run: swift build -c release --arch arm64 2>&1 | tee build.log; exit ${PIPESTATUS[0]}
+
+      - name: Self-test
+        working-directory: mac
+        run: .build/arm64-apple-macosx/release/FluxP2PMac --selftest
+
+      - name: Make app bundle
+        run: |
+          set -e
+          APP="dist/FluxCord P2P.app"
+          mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+          cp mac/.build/arm64-apple-macosx/release/FluxP2PMac "$APP/Contents/MacOS/FluxCordP2P"
+          sed "s/__VERSION__/$VERSION/g" mac/Resources/Info.plist > "$APP/Contents/Info.plist"
+          if [ -f src/FluxCord/Assets/fluxcord.png ]; then
+            mkdir -p AppIcon.iconset
+            for s in 16 32 128 256 512; do
+              sips -z $s $s src/FluxCord/Assets/fluxcord.png --out AppIcon.iconset/icon_${s}x${s}.png >/dev/null
+              d=$((s*2)); sips -z $d $d src/FluxCord/Assets/fluxcord.png --out AppIcon.iconset/icon_${s}x${s}@2x.png >/dev/null
+            done
+            iconutil -c icns AppIcon.iconset -o "$APP/Contents/Resources/AppIcon.icns"
+          fi
+          otool -L "$APP/Contents/MacOS/FluxCordP2P"
+          if otool -L "$APP/Contents/MacOS/FluxCordP2P" | grep -q homebrew; then echo "dynamic homebrew dependency left"; exit 1; fi
+          codesign --force --deep --options runtime --entitlements mac/Resources/entitlements.plist -s - "$APP"
+          codesign --verify --verbose "$APP"
+          cd dist && ditto -c -k --keepParent "FluxCord P2P.app" FluxCordP2P-macOS-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FluxCordP2P-macOS-arm64
+          path: dist/FluxCordP2P-macOS-arm64.zip
+
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: build-log
+          path: mac/build.log
