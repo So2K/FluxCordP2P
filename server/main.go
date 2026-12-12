@@ -128,6 +128,7 @@ type PeerSession struct {
 
 	WsConn      *wsConn
 	MqttCid     string
+	MqttBroker  int // index of the rendezvous broker this peer talks through
 	LanIp       string
 	LastSeenMs  int64
 
@@ -209,7 +210,7 @@ type Hub struct {
 	nextSsrc    uint32
 	msgSeq      uint64
 
-	mqttSendCh  chan mqttOutMsg
+	mqttSendCh  []chan mqttOutMsg // one outbound queue per rendezvous broker
 }
 
 type ssrcRole int
@@ -282,7 +283,7 @@ func newHub(dataDir, secret string, httpPort, udpPort int) (*Hub, error) {
 		ssrcOwner:  make(map[uint32]ssrcBinding),
 		nextSsrc:   10000,
 		msgSeq:     uint64(time.Now().UnixNano() / 1e6),
-		mqttSendCh: make(chan mqttOutMsg, 256),
+		mqttSendCh: makeBrokerQueues(len(rendezvousBrokers)),
 	}
 	h.loadOrInitState()
 	return h, nil
@@ -477,7 +478,7 @@ func (h *Hub) sendToPeer(p *PeerSession, obj interface{}) {
 	if p.MqttCid != "" {
 		if enc, err := h.encryptAEAD(raw); err == nil {
 			select {
-			case h.mqttSendCh <- mqttOutMsg{Topic: fmt.Sprintf("fluxp2p/%s/s2c/%s", h.roomTopic, p.MqttCid), Payload: enc}:
+			case h.mqttSendCh[p.MqttBroker%len(h.mqttSendCh)] <- mqttOutMsg{Topic: fmt.Sprintf("fluxp2p/%s/s2c/%s", h.roomTopic, p.MqttCid), Payload: enc}:
 			default:
 			}
 		}
@@ -1881,27 +1882,41 @@ func dialWsTls(hostPort, path, subproto string) (*wsConn, error) {
 	return &wsConn{c: tc, br: br}, nil
 }
 
-func (h *Hub) runRendezvousBridge() {
-	brokers := []struct {
-		HostPort string
-		Path     string
-	}{
-		{"broker.emqx.io:8084", "/mqtt"},
-		{"broker.hivemq.com:8884", "/mqtt"},
-	}
-	idx := 0
-	for {
-		b := brokers[idx%len(brokers)]
-		idx++
-		err := h.serveSingleBroker(b.HostPort, b.Path)
-		if err != nil {
-			log.Printf("[Rendezvous] %s disconnected (%v), retrying...", b.HostPort, err)
-		}
-		time.Sleep(3 * time.Second)
-	}
+// Clients pick whichever broker answers first, so the hub stays connected to all of them
+// at once and answers each client on the broker its request came from.
+var rendezvousBrokers = []struct {
+	HostPort string
+	Path     string
+}{
+	{"broker.emqx.io:8084", "/mqtt"},
+	{"broker.hivemq.com:8884", "/mqtt"},
+	{"test.mosquitto.org:8081", "/mqtt"},
 }
 
-func (h *Hub) serveSingleBroker(hostPort, path string) error {
+func makeBrokerQueues(n int) []chan mqttOutMsg {
+	q := make([]chan mqttOutMsg, n)
+	for i := range q {
+		q[i] = make(chan mqttOutMsg, 256)
+	}
+	return q
+}
+
+func (h *Hub) runRendezvousBridge() {
+	for i, b := range rendezvousBrokers {
+		go func(bi int, hostPort, path string) {
+			for {
+				err := h.serveSingleBroker(hostPort, path, bi)
+				if err != nil {
+					log.Printf("[Rendezvous] %s disconnected (%v), retrying...", hostPort, err)
+				}
+				time.Sleep(3 * time.Second)
+			}
+		}(i, b.HostPort, b.Path)
+	}
+	select {}
+}
+
+func (h *Hub) serveSingleBroker(hostPort, path string, bi int) error {
 	ws, err := dialWsTls(hostPort, path, "mqtt")
 	if err != nil {
 		return err
@@ -1954,7 +1969,7 @@ func (h *Hub) serveSingleBroker(hostPort, path string) error {
 			select {
 			case <-done:
 				return
-			case out := <-h.mqttSendCh:
+			case out := <-h.mqttSendCh[bi]:
 				var pb bytes.Buffer
 				pb.Write(encodeMqttStr(out.Topic))
 				pb.Write(out.Payload)
@@ -2025,14 +2040,14 @@ func (h *Hub) serveSingleBroker(hostPort, path string) error {
 					pOff += 2
 				}
 				if pOff <= totalLen {
-					h.handleRendezvousPacket(pktBytes[pOff:totalLen])
+					h.handleRendezvousPacket(pktBytes[pOff:totalLen], bi)
 				}
 			}
 		}
 	}
 }
 
-func (h *Hub) handleRendezvousPacket(cipherPayload []byte) {
+func (h *Hub) handleRendezvousPacket(cipherPayload []byte, bi int) {
 	plain, err := h.decryptAEAD(cipherPayload)
 	if err != nil {
 		return
@@ -2066,7 +2081,7 @@ func (h *Hub) handleRendezvousPacket(cipherPayload []byte) {
 		})
 		if enc, err := h.encryptAEAD(ack); err == nil {
 			select {
-			case h.mqttSendCh <- mqttOutMsg{Topic: fmt.Sprintf("fluxp2p/%s/s2c/%s", h.roomTopic, cid), Payload: enc}:
+			case h.mqttSendCh[bi] <- mqttOutMsg{Topic: fmt.Sprintf("fluxp2p/%s/s2c/%s", h.roomTopic, cid), Payload: enc}:
 			default:
 			}
 		}
@@ -2087,6 +2102,7 @@ func (h *Hub) handleRendezvousPacket(cipherPayload []byte) {
 		h.peers[sid] = p
 	}
 	p.MqttCid = cid
+	p.MqttBroker = bi
 	p.LastSeenMs = nowMs()
 	h.mu.Unlock()
 

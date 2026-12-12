@@ -113,9 +113,8 @@ struct AvatarView: View {
         ZStack {
             Circle().fill(argbColor(color, fallback: Theme.blurple))
             Text(String(name.prefix(1)).uppercased()).font(.system(size: size * 0.45, weight: .semibold)).foregroundColor(.white)
-            if let u = hub.fileURL(avatar) {
-                AsyncImage(url: u) { img in img.resizable().scaledToFill() } placeholder: { Color.clear }
-                    .clipShape(Circle())
+            if !avatar.isEmpty {
+                RoomImage(raw: avatar, fill: true) { Color.clear }.clipShape(Circle())
             }
         }
         .frame(width: size, height: size)
@@ -636,12 +635,12 @@ struct AttachmentView: View {
     let a: AttachmentItem
 
     var body: some View {
-        if a.isImage, let u = hub.fileURL(a.url) {
+        if a.isImage, hub.fileURL(a.url) != nil {
             let sz = fit(a.width, a.height)
-            AsyncImage(url: u) { img in img.resizable().scaledToFit() } placeholder: { Theme.bgSide }
+            RoomImage(raw: a.url) { Theme.bgSide }
                 .frame(width: sz.0, height: sz.1).cornerRadius(6)
-                .onTapGesture { NSWorkspace.shared.open(u) }
-        } else if let u = hub.fileURL(a.url) {
+                .onTapGesture { hub.openFile(a.url, name: a.filename) }
+        } else if hub.fileURL(a.url) != nil {
             HStack(spacing: 10) {
                 Image(systemName: a.isVideo ? "film" : "doc.fill").font(.system(size: 24)).foregroundColor(Theme.blurple)
                 VStack(alignment: .leading, spacing: 1) {
@@ -650,7 +649,7 @@ struct AttachmentView: View {
                 }
             }
             .padding(10).frame(maxWidth: 400, alignment: .leading).background(Theme.bgSide).cornerRadius(6)
-            .onTapGesture { NSWorkspace.shared.open(u) }
+            .onTapGesture { hub.openFile(a.url, name: a.filename) }
         }
     }
 
@@ -673,12 +672,34 @@ struct EmbedView: View {
                         .onTapGesture { if let u = URL(string: e.url) { NSWorkspace.shared.open(u) } }
                 }
                 if !e.description.isEmpty { Text(e.description).font(.system(size: 13)).foregroundColor(Theme.text) }
-                if !e.imageUrl.isEmpty, let u = hub.fileURL(e.imageUrl) {
-                    AsyncImage(url: u) { $0.resizable().scaledToFit() } placeholder: { Color.clear }.frame(maxWidth: 380, maxHeight: 260)
+                if !e.imageUrl.isEmpty, hub.fileURL(e.imageUrl) != nil {
+                    RoomImage(raw: e.imageUrl) { Color.clear }.frame(maxWidth: 380, maxHeight: 260)
                 }
             }
             .padding(10)
         }
         .frame(maxWidth: 440, alignment: .leading).background(Theme.bgSide).cornerRadius(4)
+    }
+}
+
+/// Image from the room (or the web). Loads through the hub, so it also works over the internet rendezvous.
+struct RoomImage<Placeholder: View>: View {
+    @EnvironmentObject var hub: Hub
+    let raw: String
+    var fill = false
+    @ViewBuilder let placeholder: () -> Placeholder
+    @State private var image: NSImage?
+
+    var body: some View {
+        Group {
+            if let image {
+                if fill { Image(nsImage: image).resizable().scaledToFill() } else { Image(nsImage: image).resizable().scaledToFit() }
+            } else {
+                placeholder()
+            }
+        }
+        .task(id: raw + (hub.viaRendezvous ? "#r" : "")) {
+            if let d = await hub.loadData(raw), let img = NSImage(data: d) { image = img }
+        }
     }
 }

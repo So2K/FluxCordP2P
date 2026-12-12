@@ -103,6 +103,13 @@ final class Hub: ObservableObject {
     private var hosts: [String] = []
     private(set) var host = "" // host:port that answered
     private var task: URLSessionWebSocketTask?
+    /// Set when the hub is reached through the encrypted MQTT rendezvous instead of a direct socket.
+    private var mqtt: MqttLink?
+    @Published private(set) var viaRendezvous = false
+    private var roomTopic = ""
+    private var fileWaiters: [String: [(Data?) -> Void]] = [:]
+    private var uploadWaiters: [String: (JSON) -> Void] = [:]
+    private let fileCache = NSCache<NSString, NSData>()
     private let session: URLSession = {
         let c = URLSessionConfiguration.default
         c.timeoutIntervalForRequest = 8
@@ -141,11 +148,11 @@ final class Hub: ObservableObject {
         secret = parsed.secret
         aeadKey = P2PCrypto.derive("fluxp2p-aead-v1", secret)
         mediaKey = P2PCrypto.derive("fluxp2p-rtp-v1", secret)
+        roomTopic = MqttLink.topic(secret: secret)
         var list: [String] = []
         if let h = parsed.host { list.append(h.contains(":") ? h : h + ":37400") }
         for h in (UserDefaults.standard.stringArray(forKey: "learnedHosts") ?? []) where !list.contains(h) { list.append(h) }
         hosts = list
-        guard !hosts.isEmpty else { phase = .failed("В ссылке нет адреса сервера"); return }
         generation += 1
         tryHost(0, gen: generation)
     }
@@ -162,13 +169,69 @@ final class Hub: ObservableObject {
         reconnectWork?.cancel(); reconnectWork = nil
         task?.cancel(with: .goingAway, reason: nil)
         task = nil
+        mqtt?.close()
+        mqtt = nil
+        viaRendezvous = false
+    }
+
+    private func authPayload() -> JSON {
+        let proof = P2PCrypto.hmacHex(key: aeadKey, "fluxp2p-auth-v1")
+        let palette: [UInt32] = [0xFF7BD88F, 0xFF60A5FA, 0xFFF472B6, 0xFFFBBF24, 0xFFA78BFA, 0xFF34D399]
+        var hash: UInt32 = 2166136261
+        for c in userId.utf16 { hash = (hash ^ UInt32(c)) &* 16777619 }
+        var auth: JSON = [
+            "op": "auth", "proof": proof, "user_id": userId, "username": nickname, "display_name": nickname,
+            "lan_ip": "", "status": "online", "color": palette[Int(hash % UInt32(palette.count))],
+        ]
+        if !LoginSettings.avatar.isEmpty { auth["avatar"] = LoginSettings.avatar }
+        return auth
+    }
+
+    /// No direct route to the hub (CGNAT, closed port): talk to it through a public MQTT broker.
+    /// Messages are AES-GCM encrypted with the room key; voice and streams still go over UDP.
+    private func tryRendezvous(_ bi: Int, gen: Int) {
+        guard gen == generation else { return }
+        if bi >= MqttLink.brokers.count {
+            phase = .failed("Сервер не отвечает. Проверь интернет; если не поможет, напиши владельцу комнаты")
+            scheduleReconnect(gen: gen)
+            return
+        }
+        phase = .connecting("через интернет")
+        disconnectSocket()
+        guard let url = URL(string: MqttLink.brokers[bi]) else { tryRendezvous(bi + 1, gen: gen); return }
+        let link = MqttLink(session: session, url: url, topic: roomTopic, aeadKey: aeadKey)
+        mqtt = link
+        viaRendezvous = true
+        host = ""
+        let gotFirst = Flag()
+        link.onJSON = { [weak self, weak link] j in
+            guard let self, let link, gen == self.generation, self.mqtt === link else { return }
+            gotFirst.v = true
+            if j.s("op") != "punch_ack" { self.handle(j) }
+        }
+        link.onClose = { [weak self, weak link] in
+            guard let self, let link, gen == self.generation, self.mqtt === link else { return }
+            if !gotFirst.v { self.tryRendezvous(bi + 1, gen: gen) } else { self.connectionLost(gen: gen) }
+        }
+        link.start()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let stun = Stun.query()
+            Task { @MainActor in
+                guard let self, gen == self.generation, self.mqtt === link else { return }
+                if let stun { link.sendPunch(ip: stun.0, port: stun.1) }
+                link.sendRpc(self.authPayload())
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 12) { [weak self] in
+            guard let self, gen == self.generation, !gotFirst.v, self.mqtt === link else { return }
+            self.tryRendezvous(bi + 1, gen: gen)
+        }
     }
 
     private func tryHost(_ idx: Int, gen: Int) {
         guard gen == generation else { return }
         if idx >= hosts.count {
-            phase = .failed("Сервер не отвечает (\(hosts.joined(separator: ", ")))")
-            scheduleReconnect(gen: gen)
+            tryRendezvous(0, gen: gen)
             return
         }
         let h = hosts[idx]
@@ -180,19 +243,11 @@ final class Hub: ObservableObject {
         task = t
         t.resume()
         host = h
-        let proof = P2PCrypto.hmacHex(key: aeadKey, "fluxp2p-auth-v1")
-        let palette: [UInt32] = [0xFF7BD88F, 0xFF60A5FA, 0xFFF472B6, 0xFFFBBF24, 0xFFA78BFA, 0xFF34D399]
-        var hash: UInt32 = 2166136261
-        for c in userId.utf16 { hash = (hash ^ UInt32(c)) &* 16777619 }
-        var auth: JSON = [
-            "op": "auth", "proof": proof, "user_id": userId, "username": nickname, "display_name": nickname,
-            "lan_ip": "", "status": "online", "color": palette[Int(hash % UInt32(palette.count))],
-        ]
-        if !LoginSettings.avatar.isEmpty { auth["avatar"] = LoginSettings.avatar }
-        sendRaw(auth, on: t)
+        sendRaw(authPayload(), on: t)
         let gotFirst = Flag()
-        // If nothing arrives quickly, try the next host.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+        // If nothing arrives quickly, try the next host (then the rendezvous).
+        let wait = UserDefaults.standard.bool(forKey: "preferRendezvous") ? 1.5 : 3.0
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait) { [weak self] in
             guard let self, gen == self.generation, !gotFirst.v, self.task === t else { return }
             self.tryHost(idx + 1, gen: gen)
         }
@@ -248,6 +303,7 @@ final class Hub: ObservableObject {
     }
 
     func send(_ j: JSON) {
+        if let m = mqtt { m.sendRpc(j); return }
         guard let t = task else { return }
         sendRaw(j, on: t)
     }
@@ -306,6 +362,13 @@ final class Hub: ObservableObject {
                          localSsrc: j.u32("local_ssrc"), videoSsrc: j.u32("video_ssrc"), audioSsrc: j.u32("audio_ssrc"),
                          streamer: j.s("streamer_user_id"), key: mediaKey, mixer: audio.mixer)
             ensureAudio()
+        case "file_data":
+            let path = j.s("path")
+            let data = j.b("ok") ? Data(base64Encoded: j.s("data_b64")) : nil
+            if let data { fileCache.setObject(data as NSData, forKey: path as NSString) }
+            for w in fileWaiters.removeValue(forKey: path) ?? [] { w(data) }
+        case "upload_res":
+            uploadWaiters.removeValue(forKey: j.s("req_id"))?(j)
         case "stream_stopped":
             if j.s("streamer_user_id") == watching { stopWatching() }
         default: break
@@ -314,6 +377,7 @@ final class Hub: ObservableObject {
 
     private func onWelcome(_ j: JSON) {
         phase = .online
+        UserDefaults.standard.set(viaRendezvous, forKey: "preferRendezvous")
         serverName = j.s("server_name").isEmpty ? "FluxCord P2P" : j.s("server_name")
         if let k = Data(base64Encoded: j.s("media_key_b64")), k.count == 32 { mediaKey = Array(k) }
         voiceSsrc = j.u32("voice_ssrc")
@@ -429,9 +493,63 @@ final class Hub: ObservableObject {
         return URL(string: "http://\(host)\(enc)")
     }
 
+    /// "/files/x" or "fluxp2p://files/x" -> "/files/x"; nil for web links.
+    func roomPath(_ raw: String) -> String? {
+        var path = raw
+        if path.lowercased().hasPrefix("fluxp2p://") { path = "/" + path.dropFirst("fluxp2p://".count) }
+        return path.hasPrefix("/") ? path : nil
+    }
+
+    /// Bytes of an image or file: over the rendezvous for room files, plain HTTP otherwise.
+    func loadData(_ raw: String) async -> Data? {
+        if viaRendezvous, let path = roomPath(raw) {
+            if let c = fileCache.object(forKey: path as NSString) { return c as Data }
+            return await withCheckedContinuation { (cont: CheckedContinuation<Data?, Never>) in
+                let first = fileWaiters[path] == nil
+                fileWaiters[path, default: []].append { cont.resume(returning: $0) }
+                if first { send(["op": "fetch_file", "path": path]) }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in
+                    for w in self?.fileWaiters.removeValue(forKey: path) ?? [] { w(nil) }
+                }
+            }
+        }
+        guard let u = fileURL(raw) else { return nil }
+        return try? await session.data(from: u).0
+    }
+
+    /// Opens an attachment in the default app; over the rendezvous it is saved to a temp file first.
+    func openFile(_ raw: String, name: String) {
+        if !viaRendezvous || roomPath(raw) == nil {
+            if let u = fileURL(raw) { NSWorkspace.shared.open(u) }
+            return
+        }
+        Task {
+            guard let d = await loadData(raw) else { return }
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("FluxP2P", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let f = dir.appendingPathComponent(name.isEmpty ? "file" : name)
+            if (try? d.write(to: f)) != nil { NSWorkspace.shared.open(f) }
+        }
+    }
+
     func upload(_ url: URL) {
         guard let cid = selectedChannel, let data = try? Data(contentsOf: url), data.count <= 30 * 1024 * 1024 else { return }
         let name = url.lastPathComponent
+        if viaRendezvous {
+            // The hub's HTTP port is not reachable; send the file inside the encrypted channel (hub limit ~6 MB).
+            guard data.count <= 6 * 1024 * 1024 else { return }
+            let rep = NSImage(data: data)?.representations.first
+            let w = rep?.pixelsWide ?? 0, h = rep?.pixelsHigh ?? 0
+            let ctype = UTTypeHelper.mime(for: url)
+            let rid = UUID().uuidString
+            uploadWaiters[rid] = { [weak self] j in
+                guard j.b("ok") else { return }
+                self?.send(["op": "send_msg", "channel_id": cid, "content": "",
+                            "attachments": [["url": j.s("path"), "filename": name, "content_type": ctype, "size": data.count, "width": w, "height": h]]])
+            }
+            send(["op": "upload_b64", "req_id": rid, "filename": name, "data_b64": data.base64EncodedString()])
+            return
+        }
         let q = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "file.bin"
         guard let u = URL(string: "http://\(host)/upload?name=\(q)") else { return }
         var req = URLRequest(url: u)

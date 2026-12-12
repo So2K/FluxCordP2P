@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// `FluxCordP2P --selftest`: run in CI to check crypto and Opus without a GUI.
@@ -33,6 +34,31 @@ enum SelfTest {
 
         let k = P2PCrypto.derive("fluxp2p-aead-v1", "test")
         print("derive len \(k.count), hmac \(P2PCrypto.hmacHex(key: k, "fluxp2p-auth-v1").prefix(16))")
+
+        // Rendezvous: AES-GCM layout nonce12|ct|tag16 (vector from Python cryptography, same as Go hub),
+        // MQTT framing split across WebSocket frames, topic derivation.
+        let topic = MqttLink.topic(secret: "test")
+        print("rendezvous topic \(topic == "5a1fe22c0e41b49c84b0f9b0" ? "ok" : "FAIL") \(topic)")
+        ok = ok && topic == "5a1fe22c0e41b49c84b0f9b0"
+        let combined = Data(hex("000102030405060708090a0bb73e3f0fe35c6f2ffdc1d663b2acc4b17eaa1be95a8fa9795cdfce93b94428a715d0d78040bb"))
+        var body = MqttLink.str("fluxp2p/t/s2c/c")
+        body.append(combined)
+        let pub = MqttLink.packet(0x30, body)
+        var stream = Data([0xD0, 0x00]) + pub.prefix(7)
+        var got = MqttLink.takePublishPayloads(&stream)
+        stream.append(pub.dropFirst(7))
+        got += MqttLink.takePublishPayloads(&stream)
+        var plainOk = false
+        if got.count == 1, let box = try? AES.GCM.SealedBox(combined: got[0]),
+           let plain = try? AES.GCM.open(box, using: SymmetricKey(data: k)) {
+            plainOk = String(data: plain, encoding: .utf8) == "{\"op\":\"welcome\",\"n\":1}"
+        }
+        print("rendezvous mqtt+aesgcm: \(plainOk && stream.isEmpty ? "ok" : "FAIL") payloads=\(got.count)")
+        ok = ok && plainOk && stream.isEmpty
+        if let sealed = try? AES.GCM.seal(Data("x".utf8), using: SymmetricKey(data: k)), let c = sealed.combined {
+            print("aesgcm combined len \(c.count == 12 + 1 + 16 ? "ok" : "FAIL")")
+            ok = ok && c.count == 29
+        }
 
         if let enc = OpusEncoderBox(), let dec = OpusDecoderBox() {
             var pcm = [Float](repeating: 0, count: kFrame * 2)
