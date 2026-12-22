@@ -1,7 +1,7 @@
 $ErrorActionPreference = 'Stop'
 $root = 'C:\Users\User\Projects\FluxCordP2P'
-$ver = '2.3.16'
-$vcvars = 'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat'
+$ver = '2.3.17'
+$vcvars = 'C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat'
 
 Write-Host "[1/5] Publishing FluxCordP2P v$ver (NativeAOT Release win-x64)..." -ForegroundColor Cyan
 dotnet publish "$root\src\FluxCord\FluxCord.csproj" -c Release -r win-x64 --self-contained -o "$root\dist\stage_clean"

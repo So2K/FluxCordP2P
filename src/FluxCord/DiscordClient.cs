@@ -374,7 +374,7 @@ public sealed partial class DiscordClient
 
     public void Disconnect()
     {
-        LeaveVoice();
+        LeaveVoice(waitForFlush: true);
         try { _connCts?.Cancel(); } catch { }
         try { _connCts?.Dispose(); } catch { }
         _connCts = null;
@@ -1682,7 +1682,7 @@ public sealed partial class DiscordClient
         });
     }
 
-    public void LeaveVoice()
+    public void LeaveVoice(bool waitForFlush = false)
     {
         bool wasConn = VoiceConnected || !string.IsNullOrEmpty(_voiceChannelId);
         StopAllWatchedStreams();
@@ -1695,13 +1695,17 @@ public sealed partial class DiscordClient
         _voiceGuildId = "";
         if (!IsDemoMode && IsConnected)
         {
-            _ = SendRpcAsync(w =>
+            var leaveTask = SendRpcAsync(w =>
             {
                 w.WriteString("op", "voice_state");
                 w.WriteString("channel_id", "");
                 w.WriteBoolean("self_mute", false);
                 w.WriteBoolean("self_deaf", false);
             });
+            if (waitForFlush)
+            {
+                try { leaveTask.Wait(450); } catch { }
+            }
         }
         if (wasConn) SoundFx.Play(UiSound.VoiceLeave);
         App.InvokeOnUiThread(Shell.StopStream);
